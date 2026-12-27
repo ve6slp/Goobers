@@ -3,17 +3,55 @@ package main
 import (
 	"context"
 	"fmt"
+	"path/filepath"
 
 	"github.com/goobers/goobers/internal/capability"
 	"github.com/goobers/goobers/internal/claimrelease"
 	"github.com/goobers/goobers/internal/claimsclient"
 	"github.com/goobers/goobers/internal/credentials"
 	"github.com/goobers/goobers/internal/httpapi"
+	"github.com/goobers/goobers/internal/instance"
 	"github.com/goobers/goobers/internal/journal"
 	"github.com/goobers/goobers/internal/localscheduler"
 	"github.com/goobers/goobers/internal/runtimewiring"
 	"github.com/goobers/goobers/providers"
 )
+
+func recoverPendingProviderClaims(ctx context.Context, l instance.Layout, log *journal.InstanceLog, active func(string) bool, release func(context.Context, localscheduler.ClaimEntry, claimrelease.Reason) error) ([]localscheduler.ClaimEntry, error) {
+	snapshot, err := localscheduler.OpenClaimLedger(filepath.Join(l.SchedulerDir(), claimLedgerFileName))
+	if err != nil {
+		return nil, err
+	}
+	client, err := fileClaimLedger(l, withClaimJournal(log)...)
+	if err != nil {
+		return nil, err
+	}
+	ctx, cancel := context.WithTimeout(withTerminalReleaseScope(ctx), terminalClaimMarkerTimeout)
+	defer cancel()
+	var released []localscheduler.ClaimEntry
+	for _, entry := range snapshot.Snapshot() {
+		if !entry.ReleasePending || !entry.SharedDeadline.IsZero() || entry.IsPublicationClaim() || active(entry.RunID) {
+			continue
+		}
+		terminal, err := claimHolderTerminal(l.Root, entry)
+		if err != nil {
+			recordClaimMarkerReleaseError(log, entry, err)
+		}
+		if !terminal {
+			continue
+		}
+		reason := claimHolderReleaseReason(l, entry.RunID)
+		ok, err := client.(claimsclient.ProviderReleaser).ReleaseWithProvider(ctx, entry, reason, func(ctx context.Context) error {
+			return release(ctx, entry, reason)
+		})
+		if err != nil {
+			recordClaimMarkerReleaseError(log, entry, err)
+		} else if ok {
+			released = append(released, entry)
+		}
+	}
+	return released, nil
+}
 
 func (s *daemonClaimService) releaseProviderClaim(ctx context.Context, request httpapi.ClaimRequest) (httpapi.ClaimResponse, error) {
 	if s.markerRelease == nil {

@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"sync"
@@ -31,6 +32,55 @@ func assertClaimReleaseReason(t *testing.T, ledger *localscheduler.ClaimLedger, 
 		if entry.ReleasedAt == nil || entry.ReleaseReason.Disposition != want {
 			t.Fatalf("release reason for %s/%s = %+v, want %s", runID, entry.ItemID, entry.ReleaseReason, want)
 		}
+	}
+}
+
+func TestRecoveryRetriesPendingProviderClaimWithoutBlockingOtherClaims(t *testing.T) {
+	l := instance.NewLayout(initDeterministicDemo(t))
+	const runID = "terminal-with-pending-release"
+	newStaleTerminalRun(t, l, runID, "default-implement", journal.PhaseCompleted, "local-ci")
+	path := filepath.Join(l.SchedulerDir(), claimLedgerFileName)
+	ledger := openTestClaimLedger(t, path)
+	key := localscheduler.ClaimKey{Gaggle: "example", Provider: "github", ExternalID: "42"}
+	if ok, _, err := ledger.ClaimScoped(key, runID, "default-implement", time.Hour); err != nil || !ok {
+		t.Fatalf("seed provider claim: ok=%v err=%v", ok, err)
+	}
+	entry, ok := ledger.LookupScoped(key)
+	if !ok {
+		t.Fatal("missing provider claim")
+	}
+	if ok, err := ledger.BeginProviderRelease(entry); err != nil || !ok {
+		t.Fatalf("reserve provider release: ok=%v err=%v", ok, err)
+	}
+	if ok, _, err := ledger.Claim("43", runID, "default-implement", time.Hour); err != nil || !ok {
+		t.Fatalf("seed ordinary claim: ok=%v err=%v", ok, err)
+	}
+	active := func(string) bool { return false }
+	if released, err := recoverClaims(l, nil, time.Now(), active, nil); err != nil || len(released) != 1 || released[0].ItemID != "43" {
+		t.Fatalf("ordinary recovery: released=%v err=%v", released, err)
+	}
+	calls := 0
+	cleanup := func(_ context.Context, claimed localscheduler.ClaimEntry, _ claimrelease.Reason) error {
+		if claimed.RunID != runID || claimed.ExternalID != "42" || !claimed.ClaimedAt.Equal(entry.ClaimedAt) {
+			t.Fatalf("cleanup called for wrong incarnation: %+v", claimed)
+		}
+		calls++
+		if calls == 1 {
+			return errors.New("provider unavailable")
+		}
+		return nil
+	}
+	if released, err := recoverPendingProviderClaims(t.Context(), l, nil, active, cleanup); err != nil || len(released) != 0 {
+		t.Fatalf("failed provider attempt: released=%v err=%v", released, err)
+	}
+	if current, ok := openTestClaimLedger(t, path).LookupScoped(key); !ok || !current.ReleasePending {
+		t.Fatalf("failed provider attempt lost cleanup custody: %+v", current)
+	}
+	if released, err := recoverPendingProviderClaims(t.Context(), l, nil, active, cleanup); err != nil || len(released) != 1 {
+		t.Fatalf("successful provider retry: released=%v err=%v", released, err)
+	}
+	if _, held := openTestClaimLedger(t, path).LookupScoped(key); held || calls != 2 {
+		t.Fatalf("cleanup not finalized: held=%v calls=%d", held, calls)
 	}
 }
 

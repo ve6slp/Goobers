@@ -1090,7 +1090,12 @@ func (u *upSession) configureAPI() int {
 	// stdout/stderr: it returns the released entries so only the synchronous
 	// startup call site below prints.
 	u.recoverExpiredClaims = func(now time.Time) ([]localscheduler.ClaimEntry, error) {
-		return recoverClaims(u.l, u.setup.InstanceLog, now, u.interventions.Active, u.claimRecoveryGate)
+		released, err := recoverClaims(u.l, u.setup.InstanceLog, now, u.interventions.Active, u.claimRecoveryGate)
+		if err != nil || !u.claimRecoveryGate.RecoveryPermitted() {
+			return released, err
+		}
+		pending, err := recoverPendingProviderClaims(u.ctx, u.l, u.setup.InstanceLog, u.interventions.Active, u.releaseProviderClaimMarker)
+		return append(released, pending...), err
 	}
 	claimPlane := newDaemonClaimService(u.l, u.setup.InstanceLog, u.recoverExpiredClaims)
 	if err := claimPlane.initializeMergeLock(); err != nil {

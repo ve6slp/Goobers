@@ -223,6 +223,9 @@ func (c ClaimLifecycle) RecoverWithResolver(
 				sharedTerminal = append(sharedTerminal, current)
 				continue
 			}
+			if current.ReleasePending {
+				continue
+			}
 			if err := ledger.ReleaseEntry(current, current.RunID, reasons[current.RunID]); err != nil {
 				cleanupErr = errors.Join(cleanupErr, fmt.Errorf("release terminal claim %s for run %s: %w", entry.ItemID, entry.RunID, err))
 				continue
