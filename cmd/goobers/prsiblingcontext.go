@@ -428,7 +428,12 @@ siblingLoop:
 				if hit {
 					reused++
 				}
-				next[key] = siblingCacheEntry{HeadSHA: pr.HeadSHA, CheckState: checkState, Files: paths, Lines: lines}
+				if hit {
+					prior.CheckState = checkState
+					next[key] = prior
+				} else {
+					next[key] = siblingCacheEntry{HeadSHA: pr.HeadSHA, CheckState: checkState, Files: paths, Lines: lines}
+				}
 				siblings = append(siblings, siblingPR{
 					Number: pr.Number, URL: pr.URL, Head: pr.Head, HeadSHA: pr.HeadSHA, Draft: pr.Draft,
 					Labels: pr.Labels, CheckState: string(checkState), Files: paths,

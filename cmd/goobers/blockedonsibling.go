@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/goobers/goobers/internal/remediationselect"
 	"github.com/goobers/goobers/providers"
 )
 
@@ -30,17 +31,6 @@ func recordedBlockedOnSiblingBlockers(ctx context.Context, provider remediationP
 
 func blockedOnSiblingScanContext(parent context.Context) (context.Context, context.CancelFunc) {
 	return context.WithTimeout(parent, stageTimeout())
-}
-
-// liveBlockedOnSiblingBlockers returns the named blocker PRs that are still
-// effective for a parked PR. A blocker resolves when it closes or while a
-// snapshot-valid merge demotion lets its successors drain around it.
-func liveBlockedOnSiblingBlockers(ctx context.Context, provider remediationProvider, repo providers.RepositoryRef, pr providers.PullRequestSummary) ([]int, error) {
-	blockers, err := recordedBlockedOnSiblingBlockers(ctx, provider, repo, pr)
-	if err != nil {
-		return nil, err
-	}
-	return filterLiveBlockedOnSiblingBlockers(ctx, provider, repo, blockers)
 }
 
 // blockedOnSiblingSelectionHold reports whether pr must be excluded from
@@ -75,34 +65,22 @@ func liveBlockedOnSiblingBlockers(ctx context.Context, provider remediationProvi
 // The escape hatch is the label itself: removing it clears the hold
 // immediately, and the reason text says so.
 //
-// unlandable names open PRs this instance cannot land (#5602). A recorded
-// blocker in it does not hold: a record written before #5602 can name a PR
-// that is only ever reviewed as advisory, and waiting on it parks the PR until
-// a human closes that sibling. A record whose every blocker is unlandable is
-// a record naming blockers, all resolved — not the missing-record case above.
-func blockedOnSiblingSelectionHold(ctx context.Context, provider remediationProvider, repo providers.RepositoryRef, pr providers.PullRequestSummary, unlandable map[int]bool) (bool, string, error) {
+// live contains only effective blockers this instance can land. An empty live
+// list is distinct from a missing or empty recorded blocker list.
+func blockedOnSiblingSelectionHold(pr providers.PullRequestSummary, recorded, live []int) (bool, string) {
 	if !hasAnyLabel(pr.Labels, []string{blockedOnSiblingLabel}) {
-		return false, "", nil
+		return false, ""
 	}
-	comments, err := provider.ListComments(ctx, repo, strconv.Itoa(pr.Number))
-	if err != nil {
-		return false, "", err
-	}
-	state, _, found := latestBlockedOnSiblingState(comments)
-	if !found || len(state.Blockers) == 0 {
+	if len(recorded) == 0 {
 		return true, fmt.Sprintf(
 			"holds %s but records no readable blocker; excluded until the record is restored or the label is removed",
 			blockedOnSiblingLabel,
-		), nil
-	}
-	live, err := filterLiveBlockedOnSiblingBlockers(ctx, provider, repo, withoutDemoted(state.Blockers, unlandable))
-	if err != nil {
-		return false, "", err
+		)
 	}
 	if len(live) == 0 {
-		return false, "", nil
+		return false, ""
 	}
-	return true, fmt.Sprintf("blocked on sibling %s", formatPRNumbers(live)), nil
+	return true, fmt.Sprintf("blocked on sibling %s", formatPRNumbers(live))
 }
 
 // formatPRNumbers renders PR numbers for a diagnostic line: "#12, #14".
@@ -117,6 +95,10 @@ func formatPRNumbers(numbers []int) string {
 // blockedOnSiblingStillBlocks reports whether pr's blocker-aware parking still
 // holds (#748). It is also used by post-merge unpark and pr-remediation.
 func blockedOnSiblingStillBlocks(ctx context.Context, provider remediationProvider, repo providers.RepositoryRef, pr providers.PullRequestSummary) (bool, error) {
+	return blockedOnSiblingStillBlocksWithLookup(ctx, provider, repo, pr, remediationselect.MemoizedNamedBlockerLookup(provider, repo))
+}
+
+func blockedOnSiblingStillBlocksWithLookup(ctx context.Context, provider remediationProvider, repo providers.RepositoryRef, pr providers.PullRequestSummary, lookup func(context.Context, int) (bool, error)) (bool, error) {
 	// A no-lander disposition is pinned to the election inputs, not to a
 	// named sibling. An empty blocker list must not erase that current hold.
 	if held, err := noLanderDeferralStillHolds(ctx, provider, repo, pr); held || err != nil {
@@ -127,7 +109,7 @@ func blockedOnSiblingStillBlocks(ctx context.Context, provider remediationProvid
 		return false, err
 	}
 	for _, blocker := range blockers {
-		blocks, err := namedBlockerStillBlocks(ctx, provider, repo, blocker)
+		blocks, err := lookup(ctx, blocker)
 		if err != nil {
 			return false, err
 		}

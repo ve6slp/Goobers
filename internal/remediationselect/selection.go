@@ -41,6 +41,7 @@ const (
 func FilterRemediationPullRequests(ctx context.Context, provider Provider, repo providers.RepositoryRef, prs []providers.PullRequestSummary, heldBranches map[string]bool) ([]providers.PullRequestSummary, map[int]int, error) {
 	var eligible []providers.PullRequestSummary
 	blockedDependents := make(map[int]int)
+	lookupBlocker := MemoizedNamedBlockerLookup(provider, repo)
 	for _, pr := range prs {
 		if heldBranches[pr.Head] {
 			continue
@@ -55,7 +56,7 @@ func FilterRemediationPullRequests(ctx context.Context, provider Provider, repo 
 		if blocked {
 			continue
 		}
-		blockedState, err := LiveBlockedOnSiblingState(ctx, provider, repo, pr)
+		blockedState, err := liveBlockedOnSiblingState(ctx, provider, repo, pr, lookupBlocker)
 		if err != nil {
 			return nil, nil, fmt.Errorf("check blocked-on-sibling state for PR #%d: %w", pr.Number, err)
 		}

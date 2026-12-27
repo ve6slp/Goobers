@@ -129,7 +129,7 @@ func TestUnparkSweepContracts(t *testing.T) {
 		},
 		{
 			name:         "blocked sibling",
-			sweep:        resolvedSiblingSweep(),
+			sweep:        resolvedSiblingSweep(nil, providers.RepositoryRef{}),
 			removeLabels: []string{blockedOnSiblingLabel},
 			listError:    "list open pull requests targeting main for blocked-on-sibling unpark: failure",
 			checkError:   "check blocked-on-sibling state for pr #42 during unpark: failure",

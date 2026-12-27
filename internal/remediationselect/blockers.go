@@ -48,8 +48,27 @@ func NamedBlockerStillBlocks(ctx context.Context, provider Provider, repo provid
 	return !demoted, nil
 }
 
+// MemoizedNamedBlockerLookup resolves each blocker once in a queue scan.
+func MemoizedNamedBlockerLookup(provider Provider, repo providers.RepositoryRef) func(context.Context, int) (bool, error) {
+	states := make(map[int]bool)
+	return func(ctx context.Context, blocker int) (bool, error) {
+		if blocks, ok := states[blocker]; ok {
+			return blocks, nil
+		}
+		blocks, err := NamedBlockerStillBlocks(ctx, provider, repo, blocker)
+		if err == nil {
+			states[blocker] = blocks
+		}
+		return blocks, err
+	}
+}
+
 // LiveBlockedOnSiblingState is a parked PR's recorded blocked-on-sibling state with Blockers narrowed to those still effective.
 func LiveBlockedOnSiblingState(ctx context.Context, provider Provider, repo providers.RepositoryRef, pr providers.PullRequestSummary) (BlockedOnSiblingState, error) {
+	return liveBlockedOnSiblingState(ctx, provider, repo, pr, MemoizedNamedBlockerLookup(provider, repo))
+}
+
+func liveBlockedOnSiblingState(ctx context.Context, provider Provider, repo providers.RepositoryRef, pr providers.PullRequestSummary, lookup func(context.Context, int) (bool, error)) (BlockedOnSiblingState, error) {
 	if !HasAnyLabel(pr.Labels, []string{BlockedOnSiblingLabel}) {
 		return BlockedOnSiblingState{}, nil
 	}
@@ -61,7 +80,7 @@ func LiveBlockedOnSiblingState(ctx context.Context, provider Provider, repo prov
 	if !found {
 		return BlockedOnSiblingState{}, nil
 	}
-	state.Blockers, err = FilterLiveBlockedOnSiblingBlockers(ctx, provider, repo, state.Blockers)
+	state.Blockers, err = FilterLiveBlockers(ctx, state.Blockers, lookup)
 	if err != nil {
 		return BlockedOnSiblingState{}, err
 	}
@@ -70,6 +89,11 @@ func LiveBlockedOnSiblingState(ctx context.Context, provider Provider, repo prov
 
 // FilterLiveBlockedOnSiblingBlockers returns the distinct blockers that still block, in first-seen order, stopping at the first lookup failure.
 func FilterLiveBlockedOnSiblingBlockers(ctx context.Context, provider Provider, repo providers.RepositoryRef, blockers []int) ([]int, error) {
+	return FilterLiveBlockers(ctx, blockers, MemoizedNamedBlockerLookup(provider, repo))
+}
+
+// FilterLiveBlockers keeps distinct live blockers in first-seen order.
+func FilterLiveBlockers(ctx context.Context, blockers []int, lookup func(context.Context, int) (bool, error)) ([]int, error) {
 	var open []int
 	seen := make(map[int]bool)
 	for _, blocker := range blockers {
@@ -77,7 +101,7 @@ func FilterLiveBlockedOnSiblingBlockers(ctx context.Context, provider Provider, 
 			continue
 		}
 		seen[blocker] = true
-		blocks, err := NamedBlockerStillBlocks(ctx, provider, repo, blocker)
+		blocks, err := lookup(ctx, blocker)
 		if err != nil {
 			return nil, err
 		}

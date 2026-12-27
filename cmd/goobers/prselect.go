@@ -21,6 +21,7 @@ import (
 	"github.com/goobers/goobers/internal/fieldpredicate"
 	"github.com/goobers/goobers/internal/instance"
 	"github.com/goobers/goobers/internal/prqueue"
+	"github.com/goobers/goobers/internal/remediationselect"
 	"github.com/goobers/goobers/internal/runner"
 
 	webhookhttp "github.com/goobers/goobers/internal/webhook"
@@ -194,7 +195,7 @@ func runPRSelectCore(
 	safetyGateBases := prSelectSafetyBases(prs, targetedPullNumber, hasTargetedPullNumber, base)
 
 	gateState, gateCode := loadPRSelectSafetyGateState(
-		ctx, gateProvider, repo, openPRs, safetyGateBases, headPrefixes, expectedAuthorLogin, stdout, stderr,
+		ctx, root, gateProvider, repo, openPRs, safetyGateBases, headPrefixes, expectedAuthorLogin, stdout, stderr,
 	)
 	if gateCode != 0 {
 		return gateCode
@@ -218,6 +219,7 @@ func runPRSelectCore(
 		pf(stderr, "error: inspect PR branch occupancy: %v\n", err)
 		return 1
 	}
+	checkReader, _ := source.(prSelectCandidateChecks)
 	for _, pr := range prs {
 		matchesTargetedPull := hasTargetedPullNumber && strconv.Itoa(pr.Number) == targetedPullNumber
 		if pr.State != "open" || (!matchesTargetedPull && pr.Base != base) ||
@@ -230,6 +232,14 @@ func runPRSelectCore(
 		if pr.Draft {
 			exclusions.recordPR(pr.Number, exclusionDraft)
 			continue
+		}
+		// Run-aborted recovery needs a passing check state before it can
+		// inspect and clear the label. Other candidates can wait.
+		checked := checkReader != nil && hasAnyLabel(pr.Labels, []string{abortedRunLabel})
+		if checked {
+			if err := checkReader.resolveCandidateChecks(ctx, repo, &pr); err != nil {
+				return failProviderStage(stderr, fmt.Sprintf("read pull request #%d checks", pr.Number), err, "selected-pr.json")
+			}
 		}
 		pr, err = reconcilePRSelectAborted(ctx, gateProvider, repo, pr, expectedAuthorLogin, stdout)
 		if err != nil {
@@ -282,6 +292,11 @@ func runPRSelectCore(
 			pf(stdout, "excluded PR #%d: forge reports a merge conflict\n", pr.Number)
 			exclusions.recordPR(pr.Number, prqueue.Conflicted)
 			continue
+		}
+		if checkReader != nil && !checked {
+			if err := checkReader.resolveCandidateChecks(ctx, repo, &pr); err != nil {
+				return failProviderStage(stderr, fmt.Sprintf("read pull request #%d checks", pr.Number), err, "selected-pr.json")
+			}
 		}
 		if !mergeReviewCheckStateEligible(pr.CheckState, allowPendingChecks) {
 			exclusions.recordPR(pr.Number, exclusionChecks)
@@ -504,20 +519,6 @@ func pullRequestsForSelection(
 		target: func(ctx context.Context, pullID string) (providers.PullRequestSummary, error) {
 			return provider.GetPullRequest(ctx, repo, pullID)
 		},
-		resolveTarget: func(ctx context.Context, pr *providers.PullRequestSummary) error {
-			checkState, err := provider.RefCheckState(ctx, repo, pr.HeadSHA)
-			if err == nil {
-				pr.CheckState = checkState
-			}
-			return err
-		},
-		resolve: func(ctx context.Context, pr *providers.PullRequestSummary) error {
-			checkState, err := provider.RefCheckState(ctx, repo, pr.HeadSHA)
-			if err == nil {
-				pr.CheckState = checkState
-			}
-			return err
-		},
 		listBase: func(ctx context.Context, base string) ([]providers.PullRequestSummary, error) {
 			return provider.ListPullRequests(ctx, providers.ListPullRequestsRequest{
 				Repository: repo, Base: base, SkipCheckState: true,
@@ -593,8 +594,10 @@ func pullRequestsForSelectionCommon(
 		if !matched {
 			continue
 		}
-		if err := resolver.resolve(ctx, &pr); err != nil {
-			return nil, nil, fmt.Errorf("read pull request #%d checks: %w", pr.Number, err)
+		if resolver.resolve != nil {
+			if err := resolver.resolve(ctx, &pr); err != nil {
+				return nil, nil, fmt.Errorf("read pull request #%d checks: %w", pr.Number, err)
+			}
 		}
 		prs = append(prs, pr)
 	}
@@ -630,6 +633,10 @@ func mergePullRequestSummaries(base []providers.PullRequestSummary, extras []pro
 type prSelectSource interface {
 	pullRequests(context.Context, providers.RepositoryRef, prSelectSourceRequest) ([]providers.PullRequestSummary, []providers.PullRequestSummary, error)
 	expectedAuthorLogin(context.Context, string) (string, error)
+}
+
+type prSelectCandidateChecks interface {
+	resolveCandidateChecks(context.Context, providers.RepositoryRef, *providers.PullRequestSummary) error
 }
 
 // prSelectSelfIdentitySource is implemented only where the configured
@@ -720,6 +727,14 @@ func (s refCheckPRSelectSource) pullRequests(ctx context.Context, repo providers
 		ctx, s.provider, repo, request.base, request.headPrefixes, request.authorScope,
 		request.identityFilters, request.triggerRef, request.completeness, request.expectedAuthorLogin,
 	)
+}
+
+func (s refCheckPRSelectSource) resolveCandidateChecks(ctx context.Context, repo providers.RepositoryRef, pr *providers.PullRequestSummary) error {
+	state, err := s.provider.RefCheckState(ctx, repo, pr.HeadSHA)
+	if err == nil {
+		pr.CheckState = state
+	}
+	return err
 }
 
 func (s refCheckPRSelectSource) resolveSelfIdentity(ctx context.Context) (string, error) {
@@ -952,6 +967,7 @@ type prSelectSafetyGateState struct {
 // is parked or aging-boosted, and no unsupported operation is attempted.
 func loadPRSelectSafetyGateState(
 	ctx context.Context,
+	root string,
 	provider remediationProvider,
 	repo providers.RepositoryRef,
 	openPRs []providers.PullRequestSummary,
@@ -974,13 +990,20 @@ func loadPRSelectSafetyGateState(
 	liveSiblingBlockers := make(map[int][]int)
 	// #5602: a recorded blocker this instance cannot land never holds a PR.
 	unlandable := unlandableSiblingSet(openPRs, headPrefixes, expectedAuthorLogin)
+	lookupBlocker := remediationselect.MemoizedNamedBlockerLookup(provider, repo)
 	recordedBlockers := make(map[int][]int, len(openPRs))
+	liveBlockers := make(map[int][]int, len(openPRs))
 	for _, pr := range openPRs {
-		blockers, err := liveBlockedOnSiblingBlockers(blockerScanCtx, provider, repo, pr)
+		blockers, err := recordedBlockedOnSiblingBlockers(blockerScanCtx, provider, repo, pr)
 		if err != nil {
 			return state, failProviderStage(stderr, fmt.Sprintf("check blocked-on-sibling state for PR #%d", pr.Number), err, "selected-pr.json")
 		}
 		recordedBlockers[pr.Number] = blockers
+		live, err := remediationselect.FilterLiveBlockers(blockerScanCtx, blockers, lookupBlocker)
+		if err != nil {
+			return state, failProviderStage(stderr, fmt.Sprintf("check blocked-on-sibling state for PR #%d", pr.Number), err, "selected-pr.json")
+		}
+		liveBlockers[pr.Number] = live
 	}
 	// A recorded blocker the election has dropped from candidacy (demoted,
 	// parked needs-human, or escalated with a park that still blocks) can
@@ -989,27 +1012,35 @@ func loadPRSelectSafetyGateState(
 	// member held behind the parked blocker, and the cluster never drains.
 	// Only PRs actually named as live blockers are resolved, so the common
 	// no-hold path costs no extra provider reads.
-	excluded, err := blockerElectionExclusions(blockerScanCtx, provider, repo, openPRs, recordedBlockers, unlandable, stderr)
+	excluded, err := blockerElectionExclusions(blockerScanCtx, provider, repo, openPRs, liveBlockers, unlandable, stderr)
 	if err != nil {
 		return state, failProviderStage(stderr, "resolve election exclusions for recorded sibling blockers", err, "selected-pr.json")
 	}
 	for _, pr := range openPRs {
-		blockers := withoutDemoted(recordedBlockers[pr.Number], excluded)
+		blockers := withoutDemoted(liveBlockers[pr.Number], excluded)
 		liveSiblingBlockers[pr.Number] = blockers
 		for _, blocker := range blockers {
 			state.blockedDependents[blocker]++
 		}
 		// #3095: selection asks the fail-closed question, which also covers the
 		// PR that holds the label with no readable blocker record — the shape
-		// liveBlockedOnSiblingBlockers reports as unblocked by design.
-		held, reason, err := blockedOnSiblingSelectionHold(blockerScanCtx, provider, repo, pr, excluded)
-		if err != nil {
-			return state, failProviderStage(stderr, fmt.Sprintf("check blocked-on-sibling state for PR #%d", pr.Number), err, "selected-pr.json")
-		}
+		// the liveness scan reports as unblocked by design.
+		held, reason := blockedOnSiblingSelectionHold(pr, recordedBlockers[pr.Number], blockers)
 		state.siblingBlocked[pr.Number] = held
 		if held {
 			state.siblingHoldReason[pr.Number] = reason
 		}
+	}
+	layout := layoutFor(root)
+	cached := loadSiblingCache(layout, stderr)
+	if cached == nil {
+		cached = make(map[string]siblingCacheEntry)
+	}
+	cacheChanged := false
+	readDiffFiles := func(ctx context.Context, pr providers.PullRequestSummary) ([]providers.ChangedFile, error) {
+		files, changed, err := foundationDiffFiles(ctx, provider, repo, pr, cached)
+		cacheChanged = cacheChanged || changed
+		return files, err
 	}
 	for _, base := range bases {
 		var basePRs []providers.PullRequestSummary
@@ -1023,7 +1054,7 @@ func loadPRSelectSafetyGateState(
 				couplingDependents = append(couplingDependents, pr)
 			}
 		}
-		couplings, couplingWarnings, err := loadFoundationCouplings(blockerScanCtx, provider, repo, couplingDependents, basePRs, state.siblingBlocked)
+		couplings, couplingWarnings, err := loadFoundationCouplings(blockerScanCtx, provider, repo, couplingDependents, basePRs, state.siblingBlocked, readDiffFiles)
 		if err != nil {
 			return state, failProviderStage(stderr, "detect foundation-coupled pull requests", err, "selected-pr.json")
 		}
@@ -1051,6 +1082,18 @@ func loadPRSelectSafetyGateState(
 			state.blockedDependents[coupling.foundation.Number]++
 			pf(stdout, "foundation-coupled: parked PR #%d behind PR #%d (%s)\n",
 				coupling.dependent.Number, coupling.foundation.Number, strings.Join(coupling.files, ", "))
+		}
+	}
+	if cacheChanged {
+		open := make(map[string]siblingCacheEntry, len(openPRs))
+		for _, pr := range openPRs {
+			key := strconv.Itoa(pr.Number)
+			if entry, ok := cached[key]; ok {
+				open[key] = entry
+			}
+		}
+		if err := saveSiblingCache(layout, open); err != nil {
+			pf(stderr, "warning: could not save foundation diff cache: %v\n", err)
 		}
 	}
 	return state, 0

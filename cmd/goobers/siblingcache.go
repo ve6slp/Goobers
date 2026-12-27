@@ -44,6 +44,10 @@ type siblingCacheEntry struct {
 	// selected in a later run, and that later run's cache hit must not
 	// silently see a stale/zero Lines value.
 	Lines int `json:"lines"`
+	// Foundation scans reuse stats only for the same repository, base and head.
+	DiffRepo    string                  `json:"diffRepo,omitempty"`
+	DiffBaseSHA string                  `json:"diffBaseSha,omitempty"`
+	DiffFiles   []providers.ChangedFile `json:"diffFiles,omitempty"`
 }
 
 // siblingCacheFile is the cache's on-disk envelope. Entries is keyed by the

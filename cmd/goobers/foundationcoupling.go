@@ -44,6 +44,7 @@ func loadFoundationCouplings(
 	dependents []providers.PullRequestSummary,
 	openPRs []providers.PullRequestSummary,
 	blocked map[int]bool,
+	readFiles func(context.Context, providers.PullRequestSummary) ([]providers.ChangedFile, error),
 ) ([]foundationCoupling, []string, error) {
 	if len(dependents) == 0 || len(openPRs) < 2 {
 		return nil, nil, nil
@@ -51,7 +52,7 @@ func loadFoundationCouplings(
 	profiles := make([]pullRequestDiffProfile, 0, len(openPRs))
 	profileIndexes := make(map[int]int, len(openPRs))
 	for _, pr := range openPRs {
-		files, err := provider.PullRequestFiles(ctx, repo, strconv.Itoa(pr.Number))
+		files, err := readFiles(ctx, pr)
 		if err != nil {
 			return nil, nil, fmt.Errorf("list files for PR #%d: %w", pr.Number, err)
 		}
@@ -129,6 +130,35 @@ func loadFoundationCouplings(
 		dependentProfiles[i] = profiles[profileIndexes[dependentProfiles[i].pr.Number]]
 	}
 	return detectFoundationCouplings(dependentProfiles, profiles, foundationBlocked), warnings, nil
+}
+
+func foundationDiffFiles(ctx context.Context, provider remediationProvider, repo providers.RepositoryRef, pr providers.PullRequestSummary, cached map[string]siblingCacheEntry) ([]providers.ChangedFile, bool, error) {
+	key, repoKey := strconv.Itoa(pr.Number), repo.CanonicalKey()
+	prior := cached[key]
+	cacheable := pr.HeadSHA != "" && pr.BaseSHA != ""
+	if cacheable && prior.DiffRepo == repoKey && prior.DiffBaseSHA == pr.BaseSHA && prior.HeadSHA == pr.HeadSHA && len(prior.DiffFiles) > 0 {
+		return prior.DiffFiles, false, nil
+	}
+	files, err := provider.PullRequestFiles(ctx, repo, key)
+	if err != nil || !cacheable || len(files) == 0 {
+		return files, false, err
+	}
+	entry := siblingCacheEntry{HeadSHA: pr.HeadSHA, DiffRepo: repoKey, DiffBaseSHA: pr.BaseSHA}
+	entry.DiffFiles = make([]providers.ChangedFile, 0, len(files))
+	entry.Files = make([]string, 0, len(files))
+	for _, file := range files {
+		entry.DiffFiles = append(entry.DiffFiles, providers.ChangedFile{
+			Path: file.Path, PreviousPath: file.PreviousPath, Status: file.Status,
+			Additions: file.Additions, Deletions: file.Deletions,
+		})
+		entry.Files = append(entry.Files, file.Path)
+		entry.Lines += file.Additions + file.Deletions
+	}
+	if prior.HeadSHA == entry.HeadSHA {
+		entry.CheckState = prior.CheckState
+	}
+	cached[key] = entry
+	return files, true, nil
 }
 
 func newPullRequestDiffProfile(pr providers.PullRequestSummary, files []providers.ChangedFile) pullRequestDiffProfile {

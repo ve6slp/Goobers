@@ -233,6 +233,34 @@ func TestPRSelectFlagsFoundationCouplingBeforeRemediation(t *testing.T) {
 	}
 }
 
+func TestPRSelectFoundationScanReusesDiffsUntilBaseMoves(t *testing.T) {
+	root := initDemo(t)
+	server := newFakeGitHubServer(t, "your-org", "your-repo")
+	addFoundationScanFixture(server, "goobers/implementation/709")
+	providerCmdEnv(t, server, "GOOBERS_CRED_GITHUB_PR_WRITE", "merge-foundation")
+	t.Setenv("GOOBERS_WORKFLOW", "merge-review")
+	t.Chdir(t.TempDir())
+
+	selectPR := func(wantFiles int) {
+		t.Helper()
+		server.resetRequestCounts()
+		code, stdout, stderr := runArgs(t, "pr-select", root)
+		if code != 0 {
+			t.Fatalf("pr-select: code = %d, stdout = %q, stderr = %q", code, stdout, stderr)
+		}
+		if got := selectedPullNumber(t, "selected-pr.json"); got != "709" {
+			t.Fatalf("selected PR = %s, want foundation PR #709", got)
+		}
+		if files, _ := server.requestCounts(); files != wantFiles {
+			t.Fatalf("pull-request file reads = %d, want %d", files, wantFiles)
+		}
+	}
+	selectPR(2)
+	selectPR(0)
+	server.setPRBase(709, "new-base")
+	selectPR(1)
+}
+
 func TestPRSelectFoundationScanIncludesNonGooberPR(t *testing.T) {
 	root := initDemo(t)
 	server := newFakeGitHubServer(t, "your-org", "your-repo")

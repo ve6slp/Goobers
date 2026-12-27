@@ -205,31 +205,6 @@ func TestUnlandableSiblingSetMatchesSelectionScope(t *testing.T) {
 	}
 }
 
-// TestBlockedOnSiblingSelectionHoldIgnoresUnlandableBlocker covers a park
-// record written before #5602 that names a PR this instance cannot land.
-func TestBlockedOnSiblingSelectionHoldIgnoresUnlandableBlocker(t *testing.T) {
-	repo := providers.RepositoryRef{Owner: "your-org", Name: "your-repo"}
-	server := newFakeGitHubServer(t, repo.Owner, repo.Name)
-	server.addIssue(scope5602Unlandable, "out-of-scope blocker, still open")
-	server.addIssue(scope5602Selected, "parked PR")
-	server.addComment(scope5602Selected, blockedOnSiblingCommentFor(t, scope5602Unlandable))
-	provider := server.newGitHubProvider("token")
-	parked := providers.PullRequestSummary{
-		Number: scope5602Selected, State: "open", Base: "main",
-		Head: "goobers/implementation/run-10", Labels: []string{blockedOnSiblingLabel},
-	}
-	ctx := context.Background()
-
-	held, reason, err := blockedOnSiblingSelectionHold(ctx, provider, repo, parked, nil)
-	if err != nil || !held {
-		t.Fatalf("control: held = %t (%q), err = %v; want held while the named blocker is open and in scope", held, reason, err)
-	}
-	held, reason, err = blockedOnSiblingSelectionHold(ctx, provider, repo, parked, map[int]bool{scope5602Unlandable: true})
-	if err != nil || held {
-		t.Fatalf("held = %t (%q), err = %v; want not held: its only blocker is one this instance cannot land", held, reason, err)
-	}
-}
-
 // TestPRSelectSelectsPRParkedBehindUnlandableSibling is the observed shape end
 // to end: the managed PR has been parked since before #5602 behind an open PR
 // outside headPrefixes. Selection must take it rather than report the queue

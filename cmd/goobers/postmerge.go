@@ -12,6 +12,7 @@ import (
 
 	"github.com/goobers/goobers/internal/capability"
 	"github.com/goobers/goobers/internal/providerconfig"
+	"github.com/goobers/goobers/internal/remediationselect"
 	"github.com/goobers/goobers/providers"
 )
 
@@ -727,21 +728,24 @@ func selfHealedDemotionSweep() unparkSweep {
 // a single failure is a warning, never fatal to the merge that already
 // succeeded or to the other siblings.
 func unparkResolvedSiblings(ctx context.Context, provider remediationProvider, repo providers.RepositoryRef, mergedNumber int, base string, _ io.Writer) ([]int, []error) {
-	return unparkMatchingPRs(ctx, provider, repo, mergedNumber, base, resolvedSiblingSweep())
+	return unparkMatchingPRs(ctx, provider, repo, mergedNumber, base, resolvedSiblingSweep(provider, repo))
 }
 
 func unparkResolvedSiblingsFrom(ctx context.Context, provider remediationProvider, repo providers.RepositoryRef, mergedNumber int, others []providers.PullRequestSummary, _ io.Writer) ([]int, []error) {
-	return unparkMatchingPRsFrom(ctx, provider, repo, mergedNumber, others, resolvedSiblingSweep())
+	return unparkMatchingPRsFrom(ctx, provider, repo, mergedNumber, others, resolvedSiblingSweep(provider, repo))
 }
 
-func resolvedSiblingSweep() unparkSweep {
+func resolvedSiblingSweep(provider remediationProvider, repo providers.RepositoryRef) unparkSweep {
+	lookup := remediationselect.MemoizedNamedBlockerLookup(provider, repo)
 	return unparkSweep{
 		label:        blockedOnSiblingLabel,
 		removeLabels: []string{blockedOnSiblingLabel},
 		listError: func(base string, err error) error {
 			return fmt.Errorf("list open pull requests targeting %s for blocked-on-sibling unpark: %w", base, err)
 		},
-		check: blockedOnSiblingStillBlocks,
+		check: func(ctx context.Context, provider remediationProvider, repo providers.RepositoryRef, pr providers.PullRequestSummary) (bool, error) {
+			return blockedOnSiblingStillBlocksWithLookup(ctx, provider, repo, pr, lookup)
+		},
 		checkError: func(number int, err error) error {
 			return fmt.Errorf("check blocked-on-sibling state for pr #%d during unpark: %w", number, err)
 		},
