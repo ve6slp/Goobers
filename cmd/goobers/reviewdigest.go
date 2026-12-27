@@ -74,14 +74,9 @@ func reviewDigestLabels(selectedLabels []string) []string {
 
 // cachedBlockerVerdictStillApplies reports whether a cached blocked-on-sibling
 // verdict is still accurate enough to reuse for the selected PR given the
-// current open-PR set: the PR must still be blocked, i.e. at least one sibling
-// the verdict named as a blocker (Finding.BlockingPRs on a cross-pr-blocked
-// finding, #747) is still an open, non-merge-demoted PR. This mirrors
-// blockedOnSiblingStillBlocks / liveBlockedOnSiblingBlockers exactly (#748/#950:
-// a merged, closed, or merge-demoted blocker no longer holds a successor back).
-//
-// When every named blocker has resolved, the PR may now be free to progress, so
-// the cached "blocked" verdict must NOT be reused — force a fresh review. A
+// current open-PR set. FIFO election consumes all the named blockers, so a
+// resolved predecessor can prevent election even when other blockers remain
+// open. Force a fresh review if any named blocker is absent or merge-demoted. A
 // verdict that names no blockers (a pass, or a content needs-changes) always
 // still applies here: its validity is fully captured by the head/base
 // reviewDigest, and no amount of sibling churn changes it (#1237).
@@ -95,11 +90,11 @@ func cachedBlockerVerdictStillApplies(v apiv1.Verdict, siblings []siblingPR) boo
 		stillBlocking[s.Number] = !hasAnyLabel(s.Labels, []string{mergeDemotedLabel})
 	}
 	for _, blocker := range blockers {
-		if stillBlocking[blocker] {
-			return true
+		if !stillBlocking[blocker] {
+			return false
 		}
 	}
-	return false
+	return true
 }
 
 type authenticatedBacklogProvider interface {

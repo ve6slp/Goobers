@@ -817,10 +817,9 @@ func resolveCachedGateVerdict(ctx context.Context, provider remediationProvider,
 			pf(stdout, "PR #%d: %s — invalidated the standing fail verdict and forcing a fresh review\n", selectedNumber, reason)
 		} else if cached != nil && !cachedBlockerVerdictStillApplies(*cached, siblings) {
 			// The head/base key still matches, but the cached verdict is a
-			// blocked-on-sibling verdict whose named blocker(s) have all resolved
-			// (merged/closed/demoted). Reusing it would keep the PR parked behind
-			// a block that no longer exists, so force a fresh review (#1237).
-			pf(stderr, "info: cached verdict's named blocker(s) have resolved; forcing a fresh review\n")
+			// blocked-on-sibling verdict with a resolved blocker. Replaying it
+			// could give lander election a predecessor that no longer exists.
+			pf(stderr, "info: cached verdict names a resolved blocker; forcing a fresh review\n")
 		} else if cached != nil && cached.Decision == apiv1.VerdictEscalate {
 			// #6061: an escalation is apply-verdict's published disposition, not
 			// an outcome the review gate routes. Review afresh instead of replaying it.

@@ -67,10 +67,9 @@ func TestComputeReviewDigestRejectsIncompleteKey(t *testing.T) {
 }
 
 // TestCachedBlockerVerdictStillApplies is #1237's relevance gate: a cached
-// blocked-on-sibling verdict may be reused only while at least one sibling it
-// named as a blocker is still an open, non-merge-demoted PR (mirrors
-// blockedOnSiblingStillBlocks). A verdict that names no blockers (a pass or a
-// content needs-changes) always still applies — its validity is captured by the
+// blocked-on-sibling verdict may be reused only while every sibling it named
+// as a blocker is still an open, non-merge-demoted PR. A verdict that names no
+// blockers (a pass or a content needs-changes) always still applies — its validity is captured by the
 // head/base digest, unaffected by any sibling churn.
 func TestCachedBlockerVerdictStillApplies(t *testing.T) {
 	blockedOn := func(prs ...int) apiv1.Verdict {
@@ -94,7 +93,8 @@ func TestCachedBlockerVerdictStillApplies(t *testing.T) {
 		{"blocker still open", blockedOn(11), []siblingPR{openSibling(11)}, true},
 		{"blocker resolved (no longer open)", blockedOn(11), []siblingPR{openSibling(12)}, false},
 		{"blocker demoted", blockedOn(11), []siblingPR{openSibling(11, mergeDemotedLabel)}, false},
-		{"one of two blockers still open", blockedOn(11, 12), []siblingPR{openSibling(11)}, true},
+		{"both blockers still open", blockedOn(11, 12), []siblingPR{openSibling(11), openSibling(12)}, true},
+		{"older blocker closed, newer blocker still open", blockedOn(9, 11), []siblingPR{openSibling(11)}, false},
 		{"all blockers resolved", blockedOn(11, 12), []siblingPR{openSibling(99)}, false},
 		{"pass cites no blocker — churn irrelevant", apiv1.Verdict{Decision: apiv1.VerdictPass}, []siblingPR{openSibling(11)}, true},
 		{"content needs-changes cites no blocker", apiv1.Verdict{Decision: apiv1.VerdictNeedsChanges, Findings: []apiv1.Finding{{Severity: apiv1.SeverityError, Message: "fix this", Class: apiv1.FindingSubstantive}}}, nil, true},
@@ -423,6 +423,7 @@ func TestGatherSiblingContextSiblingStateChurnKeepsCache(t *testing.T) {
 // to progress, so force a fresh review.
 func TestGatherSiblingContextResolvedBlockerMissesCache(t *testing.T) {
 	root, server, reviewedDigest := seedVerdictCacheFixture(t)
+	server.addOpenPR(9, "goobers/implementation/run-9", "main", "sha9head", "shamainbase", false, nil, selectedPRFiles)
 	server.addComment(10, renderVerdictComment(apiv1.Verdict{
 		Decision:    apiv1.VerdictNeedsChanges,
 		Digest:      reviewedDigest,
@@ -430,23 +431,23 @@ func TestGatherSiblingContextResolvedBlockerMissesCache(t *testing.T) {
 		HeadSHA:     "sha10head",
 		BaseSHA:     "shamainbase",
 		Findings: []apiv1.Finding{{
-			Severity: apiv1.SeverityWarning, Message: "blocked on #11 (must merge first)",
-			Class: apiv1.FindingCrossPRBlocked, BlockingPRs: []int{11},
+			Severity: apiv1.SeverityWarning, Message: "blocked on #9 and #11",
+			Class: apiv1.FindingCrossPRBlocked, BlockingPRs: []int{9, 11},
 		}},
 	}))
-	// #11 is the named blocker; while it stays open the cache still applies.
+	// Both blockers are open, so the cache still applies.
 	blocked := readSiblingContextResultAfterGather(t, root)
 	if blocked.ReviewDigest != reviewedDigest || blocked.CachedVerdictJSON == "" {
 		t.Fatalf("with the named blocker still open, want a stable cache hit; got digest %q cached %q", blocked.ReviewDigest, blocked.CachedVerdictJSON)
 	}
-	// Resolve the named blocker: #11 is no longer an open sibling.
-	server.setPRClosed(11)
+	// The FIFO predecessor closed; the newer blocker is still open.
+	server.setPRClosed(9)
 	resolved := readSiblingContextResultAfterGather(t, root)
 	if resolved.ReviewDigest != reviewedDigest {
 		t.Fatalf("reviewDigest = %q, want it unchanged at %q (selected PR's own head/base did not move)", resolved.ReviewDigest, reviewedDigest)
 	}
 	if resolved.CachedVerdictJSON != "" {
-		t.Fatalf("cachedVerdictJson = %q, want empty after the named blocker resolved — must force a fresh review (#1237)", resolved.CachedVerdictJSON)
+		t.Fatalf("cachedVerdictJson = %q, want empty after #9 closed even though #11 is still open", resolved.CachedVerdictJSON)
 	}
 }
 
