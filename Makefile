@@ -354,6 +354,11 @@ schema-description-coverage:
 test: schema-description-coverage
 	$(GIT_TEST_FSYNC_OFF) $(JOURNAL_TEST_FSYNC_OFF) $(GO_TEST_NETWORK_OFF) $(GO) run ./test/hermetic --go-command "$(GO)" -- -race -timeout $(GO_TEST_TIMEOUT) -covermode=atomic -coverprofile=coverage.out ./...
 
+## test-recovery-selection: Verify recovery candidate selection and strict delivery authorization.
+.PHONY: test-recovery-selection
+test-recovery-selection:
+	$(GIT_TEST_FSYNC_OFF) $(JOURNAL_TEST_FSYNC_OFF) $(GO_TEST_NETWORK_OFF) $(GO) run ./test/hermetic --go-command "$(GO)" -- -race -timeout $(GO_TEST_TIMEOUT) -run '^Test(SelectIssueRecovery|RecoveryCaptureOrder|RecoveryClaimMatching|RecoveryDelivery)' -count=1 ./cmd/goobers
+
 ## portal-ci: Audit dependencies, install, type-check, build, test, run browser e2e, check dead code, and verify the Go wire contract.
 .PHONY: portal-install portal-audit portal-typecheck portal-build portal-test portal-playwright-install portal-e2e portal-deadcode portal-contract portal-ci
 portal-install:

@@ -114,7 +114,7 @@ func lastRecoverySourceSeq(t *testing.T, layout instance.Layout, runID string) u
 }
 
 func TestRecoveryDeliveryRequiresExclusiveIssueLease(t *testing.T) {
-	for _, mode := range []string{"live", "expired", "released", "released-and-reclaimed", "multiple", "foreign-run", "foreign-repository"} {
+	for _, mode := range []string{"live", "expired", "released", "released-and-reclaimed", "multiple", "ambiguous-history", "foreign-run", "foreign-repository"} {
 		t.Run(mode, func(t *testing.T) {
 			layout := instance.NewLayout(initDemo(t))
 			now := time.Now().UTC()
@@ -147,6 +147,8 @@ func TestRecoveryDeliveryRequiresExclusiveIssueLease(t *testing.T) {
 				if ok, _, err := ledger.Claim("8", runID, "implementation-recovery", time.Hour); err != nil || !ok {
 					t.Fatalf("second claim: %t %v", ok, err)
 				}
+			case "ambiguous-history":
+				seedItemRepositoryForTest(t, layout, runID, "8", repo)
 			case "foreign-run":
 				requestedRun = "another-run"
 			case "foreign-repository":

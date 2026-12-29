@@ -59,6 +59,75 @@ func TestSelectIssueRecoveryIgnoresUnrelatedStaleRetentionTemp(t *testing.T) {
 	}
 }
 
+func TestSelectIssueRecoverySkipsUnusableClaimHistory(t *testing.T) {
+	for _, mode := range []string{"ambiguous-unrelated", "ambiguous-matching", "ambiguous-abandoned", "malformed", "key-mismatch"} {
+		for _, healthy := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/healthy=%t", mode, healthy), func(t *testing.T) {
+				layout := instance.NewLayout(initDemo(t))
+				now := time.Now().UTC()
+				repo := providers.RepositoryRef{Provider: providers.ProviderGitHub, Owner: "team", Name: "repo"}
+				itemID := "8"
+				if mode == "ambiguous-matching" {
+					itemID = "7"
+				}
+				const runID = "unusable"
+				path := seedRecoverySelection(t, layout, repo, runID, itemID, now, now.Add(time.Hour), true)
+				event := journal.Event{Type: journal.EventRunnerAnnotation, RunID: runID, Runner: map[string]any{
+					"annotation": itemRepoAnnotation, "key": itemRepoKey(runID, "9"),
+					"repositoryKey": repo.CanonicalKey(), "itemId": "9", "kind": itemKindPullRequest,
+				}}
+				switch mode {
+				case "malformed":
+					delete(event.Runner, "repositoryKey")
+				case "key-mismatch":
+					event.Runner["key"] = itemRepoKey("another-run", "9")
+				}
+				log, _, err := journal.OpenInstanceLog(layout.SchedulerDir())
+				if err != nil {
+					t.Fatal(err)
+				}
+				appendErr, closeErr := log.Append(event), log.Close()
+				if appendErr != nil || closeErr != nil {
+					t.Fatalf("claim journal: %v %v", appendErr, closeErr)
+				}
+				if mode == "ambiguous-abandoned" {
+					record, err := recovery.ReadRecord(path)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if err := abandonRecoveryRecord(t.Context(), layout, runID, record.Ref, record.PatchDigest); err != nil {
+						t.Fatal(err)
+					}
+				}
+				var want string
+				if healthy {
+					want = seedRecoverySelection(t, layout, repo, "healthy", "7", now.Add(-time.Hour), now.Add(time.Hour), true)
+				}
+				got, err := selectIssueRecovery(t.Context(), layout, repo.CanonicalKey(), "7", now)
+				if healthy {
+					if err != nil || got.RecordPath != want {
+						t.Fatalf("selection: %+v %v, want %s", got, err, want)
+					}
+					if _, err := validateRecoverySelection(layout, got, now); err != nil {
+						t.Fatalf("healthy recovery cannot be consumed: %v", err)
+					}
+				} else {
+					if !errors.Is(err, recovery.ErrNoMatchingSnapshot) || got.RecordPath != "" {
+						t.Fatalf("selection: %+v %v, want ErrNoMatchingSnapshot", got, err)
+					}
+					result, _, err := recoveryResumeOutcome("", recoveryResumeSource{}, err)
+					if err != nil || result.ResumeStatus != "fresh" {
+						t.Fatalf("no usable candidate must start fresh: %+v %v", result, err)
+					}
+				}
+				if _, err := os.Stat(path); err != nil {
+					t.Fatalf("selection removed unusable retained evidence: %v", err)
+				}
+			})
+		}
+	}
+}
+
 func TestSelectIssueRecoveryRefusesAbandonedSnapshotBeforeReaping(t *testing.T) {
 	layout := instance.NewLayout(initDemo(t))
 	now := time.Now().UTC()

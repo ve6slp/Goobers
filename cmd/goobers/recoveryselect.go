@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"fmt"
+	"log"
 	"slices"
 	"time"
 
@@ -42,7 +43,10 @@ func selectIssueRecovery(ctx context.Context, layout instance.Layout, repository
 		}
 		matched, err := recoveryClaimMatches(events, entry.Record.RunID, repositoryKey, issueID)
 		if err != nil {
-			return recovery.InventoryEntry{}, err
+			// Invalid claim history disqualifies this candidate, not recovery
+			// for other claims. Direct delivery authorization stays strict.
+			log.Printf("warning: skipping recovery candidate run=%q ref=%q: %v", entry.Record.RunID, entry.Record.Ref, err)
+			continue
 		}
 		if !matched {
 			continue

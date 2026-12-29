@@ -22,6 +22,13 @@ when the journal has no `run.finished` event, and all three are omitted when a
 claims-plane daemon that predates them serves the archive; they are never
 inferred.
 
+Automatic selection skips retained candidates with malformed or ambiguous
+claimed-item annotations, logging the source run, recovery ref, and rejection
+reason. Such candidates cannot authorize restoration or block a valid candidate
+for another claim; if no usable candidate matches, `recovery-resume` starts
+fresh. Skipping does not delete retained evidence. Receiving-run custody checks
+remain strict, as do inventory, archive, abandonment, and selection-tie checks.
+
 ## Retirement
 
 The retention sweep requires the source run to be terminal and its journal

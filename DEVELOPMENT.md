@@ -50,7 +50,12 @@ make tidy-check  # verify go.mod and go.sum match tidy output
 make ci          # merge gate: Go, configuration, portal, and workflow contracts
 make verify-full # merge gate plus integration, platform, and coverage checks
 make vulncheck   # scan reachable Go code for known vulnerabilities
+make test-recovery-selection # focused recovery selection and custody regressions
 ```
+
+`make build-goobers BIN=.tools` builds the dashboard-enabled executable at
+`.tools/goobers` without installing or replacing a global binary. `BIN` may
+also name an absolute output directory.
 
 Use the smallest relevant command while iterating, then run the validation tier
 required by [CONTRIBUTING.md](CONTRIBUTING.md#validation-tier-contract) before
